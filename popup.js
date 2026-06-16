@@ -62,6 +62,128 @@ function renderSignerInfo(certDetails, signerPubkeys, tabId) {
   }
 }
 
+const DEFAULT_MARK_URL = 'https://xmark.cc';
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, function(c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+  });
+}
+
+function getMarkUrl() {
+  return browser.storage.local.get('markUrl')
+    .then(function(r) { return r.markUrl || DEFAULT_MARK_URL; })
+    .catch(function() { return DEFAULT_MARK_URL; });
+}
+
+// Source description: the <meta name="description"> content, else the page
+// title, else the page URL.
+function getPageDesc(tab) {
+  return browser.tabs.executeScript(tab.id, {
+    code: 'var m=document.querySelector(\'meta[name="description"]\');(m&&m.content)?m.content:"";'
+  }).then(function(res) {
+    var d = (res && res.length && res[0]) ? res[0] : '';
+    if (d && d.trim()) return d;
+    if (tab.title && tab.title.trim()) return tab.title;
+    return tab.url || '';
+  }).catch(function() {
+    return (tab.title && tab.title.trim()) ? tab.title : (tab.url || '');
+  });
+}
+
+// Normalize a description for marking: non-alphanumeric/dash characters become
+// spaces, runs of spaces collapse to one, lowercase, capped at 92 chars.
+function processDesc(s) {
+  var out = (s || '').replace(/[^A-Za-z0-9-]+/g, ' ');
+  out = out.replace(/ {2,}/g, ' ').trim().toLowerCase();
+  return out.slice(0, 92);
+}
+
+// "Mark" button: sends a markdesclink request to the marking server with the
+// page description, the address-bar URL, and the loaded cert's sha256 hash.
+function setupMarkButton(tab, state) {
+  var btn = document.getElementById('mark-btn');
+  var result = document.getElementById('mark-result');
+  var descInput = document.getElementById('mark-desc');
+  if (!btn) return;
+
+  // Pre-fill the editable description preview with the normalized description.
+  if (descInput) {
+    getPageDesc(tab).then(function(d) {
+      descInput.value = processDesc(d);
+    });
+    // On phones the on-screen keyboard can cover the textarea; scroll it into
+    // view once the keyboard has appeared (body has extra bottom padding).
+    descInput.addEventListener('focus', function() {
+      setTimeout(function() {
+        descInput.scrollIntoView({ block: 'start' });
+      }, 300);
+    });
+  }
+
+  btn.addEventListener('click', function() {
+    result.className = '';
+    result.textContent = '';
+    var link = tab.url;
+    var desc = descInput ? descInput.value.trim() : '';
+    var isOnion = false;
+    try { isOnion = new URL(link).hostname.endsWith('.onion'); } catch (e) {}
+    var cert = state && state.browserCertHash;
+    if (!desc) {
+      result.className = 'mark-err';
+      result.innerHTML = '&#10008; Description is empty';
+      return;
+    }
+    // Onion links encode their identity (cert) in the address, so no cert is
+    // needed; everything else requires the loaded certificate.
+    if (!isOnion && !cert) {
+      result.className = 'mark-err';
+      result.innerHTML = '&#10008; No certificate loaded for this page';
+      return;
+    }
+    btn.disabled = true;
+    result.className = '';
+    result.textContent = 'Marking…';
+    getMarkUrl().then(function(markUrl) {
+      var url = markUrl + '/cgi-bin/act?a=markdesclink'
+        + '&desc=' + encodeURIComponent(desc)
+        + '&link=' + encodeURIComponent(link);
+      if (!isOnion && cert) {
+        url += '&cert=' + encodeURIComponent(cert);
+      }
+      return fetch(url);
+    }).then(function(resp) {
+      return resp.json();
+    }).then(function(data) {
+      var ok = false, errMsg = '';
+      if (data.error) {
+        errMsg = data.error;
+      } else if (data.bitmark_rpc_response) {
+        try {
+          var rpc = JSON.parse(data.bitmark_rpc_response);
+          if (rpc.error) errMsg = String(rpc.error);
+          else if (rpc.result) ok = true;
+          else errMsg = 'unexpected marking response';
+        } catch (e) { errMsg = 'could not parse marking response'; }
+      } else {
+        errMsg = 'unexpected response';
+      }
+      if (ok) {
+        result.className = 'mark-ok';
+        result.innerHTML = '&#10004; Marked';
+      } else {
+        result.className = 'mark-err';
+        result.innerHTML = '&#10008; ' + escapeHtml(errMsg);
+      }
+    }).catch(function(e) {
+      result.className = 'mark-err';
+      result.innerHTML = '&#10008; ' + escapeHtml(e && e.message ? e.message : 'network error');
+    }).then(function() {
+      btn.disabled = false;
+    });
+  });
+}
+
 async function init() {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   if (!tabs || tabs.length === 0) return;
@@ -71,6 +193,9 @@ async function init() {
 
   document.getElementById('loading').style.display = 'none';
   document.getElementById('content').style.display = 'block';
+
+  // The mark button is available regardless of the shield state.
+  setupMarkButton(tab, state);
 
   const domainEl = document.getElementById('domain');
   const statusBox = document.getElementById('status-box');
@@ -180,6 +305,10 @@ async function init() {
     statusBox.innerHTML = '<div class="status grey"><span class="status-icon">-</span><span class="status-text">This domain has no marked certificates via Linkmark</span></div>';
 
     certDetails.innerHTML = '<div class="cert-info"><div><span class="label">Browser cert: </span><span class="value">' + showHash(state.browserCertHash) + '</span></div></div>';
+
+  } else if (state.status === 'onion_secure') {
+    statusBox.innerHTML = '<div class="status green"><span class="status-icon"><svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" style="width:1.6rem;height:1.6rem;vertical-align:middle"><path d="M16 7 C16 4 18 3 20 3 C19 5 18 6 16 7Z" fill="#7D4698"/><path d="M16 7 C16 5 15 4 13 4 C14 6 15 6 16 7Z" fill="#7D4698"/><path d="M16 7 C9 9 6 15 8 21 C9.5 26 13 28 16 28 C19 28 22.5 26 24 21 C26 15 23 9 16 7Z" fill="#7D4698"/><path d="M16 12 C13 14 12 18 13 22" stroke="#C9A6E0" stroke-width="1.4" fill="none" stroke-linecap="round"/><path d="M16 12 C19 14 20 18 19 22" stroke="#C9A6E0" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg></span><span class="status-text">Onion address — cryptographically secure</span></div>';
+    certDetails.innerHTML = '<div class="cert-info"><span class="label">This is a Tor hidden service. The address itself is derived from the service\'s cryptographic key, providing authentication without a traditional certificate.</span></div>';
 
   } else if (state.status === 'error') {
     statusBox.innerHTML = '<div class="status grey"><span class="status-icon">E</span><span class="status-text">Could not reach Certimark API</span></div>';

@@ -21,7 +21,7 @@
       "32": "icons/icon-grey-32.png",
       "48": "icons/icon-grey-48.png"
     },
-    "show_matches": ["https://*/*"]
+    "show_matches": ["https://*/*", "*://*.onion/*"]
   },
   "options_ui": {
     "page": "options.html"

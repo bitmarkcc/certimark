@@ -65,6 +65,17 @@ body {
 a { color: #89B4FA; text-decoration: none; }
 a:hover { text-decoration: underline; }
 #loading { color: #A6ADC8; }
+.mark-row { margin-top: 0.9rem; border-top: 1px solid #313244; padding-top: 0.8rem; }
+.mark-desc { display: block; width: 100%; box-sizing: border-box; margin-bottom: 0.6rem; padding: 0.5rem; font-size: 0.9rem; font-family: inherit; background: #181825; color: #CDD6F4; border: 1px solid #4A4952; border-radius: 4px; resize: vertical; }
+.mark-desc:focus { outline: none; border-color: #89B4FA; }
+.mark-action { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.mark-btn { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.5rem 0.9rem; background: #313244; color: #CDD6F4; border: 1px solid #4A4952; border-radius: 4px; cursor: pointer; font-size: 1rem; }
+.mark-btn:hover { background: #45475A; }
+.mark-btn:disabled { opacity: 0.6; cursor: default; }
+.mark-btn img { width: 1.4rem; height: 1.4rem; }
+#mark-result { flex: 1 1 auto; min-width: 0; font-size: 0.9rem; word-break: break-word; }
+#mark-result.mark-ok { color: #A6E3A1; }
+#mark-result.mark-err { color: #F38BA8; }
 </style>
 </head>
 <body>
@@ -74,6 +85,13 @@ a:hover { text-decoration: underline; }
   <div id="status-box"></div>
   <div id="cert-details"></div>
   <div id="actions"></div>
+  <div class="mark-row">
+    <textarea id="mark-desc" class="mark-desc" maxlength="92" rows="3" placeholder="description to mark…"></textarea>
+    <div class="mark-action">
+      <button class="mark-btn" id="mark-btn"><img src="icons/bitmark128.png" alt="">mark</button>
+      <div id="mark-result"></div>
+    </div>
+  </div>
 </div>
 <script src="popup.js"></script>
 </body>

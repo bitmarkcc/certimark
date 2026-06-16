@@ -125,15 +125,20 @@ async function computeSPKIDigest(certDER) {
   return btoa(binary);
 }
 
-async function queryApi(domain) {
-  // Check cache
-  const cached = apiCache[domain];
+async function queryApi(domain, path) {
+  path = path || '';
+  // Check cache (keyed by domain + path)
+  const cacheKey = domain + '|' + path;
+  const cached = apiCache[cacheKey];
   if (cached && (Date.now() - cached.timestamp) < CACHE_TTL) {
     return cached.data;
   }
 
   const apiUrl = await getApiUrl();
-  const url = apiUrl + '/check?domain=' + encodeURIComponent(domain);
+  let url = apiUrl + '/check?domain=' + encodeURIComponent(domain);
+  if (path) {
+    url += '&path=' + encodeURIComponent(path);
+  }
 
   try {
     const resp = await fetch(url, { method: 'GET' });
@@ -141,7 +146,7 @@ async function queryApi(domain) {
       return null;
     }
     const data = await resp.json();
-    apiCache[domain] = { data: data, timestamp: Date.now() };
+    apiCache[cacheKey] = { data: data, timestamp: Date.now() };
     return data;
   } catch (e) {
     return null;
@@ -149,12 +154,13 @@ async function queryApi(domain) {
 }
 
 function updateIcon(tabId, state) {
-  // state: 'match_top', 'match_other', 'no_match', 'not_marked', 'error', 'trusted', 'signed_trusted'
+  // state: 'match_top', 'match_other', 'no_match', 'not_marked', 'error', 'trusted', 'signed_trusted', 'onion_secure'
   var color;
   switch (state) {
     case 'match_top':
     case 'trusted':
     case 'signed_trusted':
+    case 'onion_secure':
       color = 'green';
       break;
     case 'match_other':
@@ -178,14 +184,7 @@ function updateIcon(tabId, state) {
   });
 }
 
-async function checkCert(requestId, tabId, hostname) {
-  let securityInfo;
-  try {
-    securityInfo = await browser.webRequest.getSecurityInfo(requestId, { certificateChain: true });
-  } catch (e) {
-    return;
-  }
-
+async function checkCert(tabId, hostname, path, securityInfo) {
   if (!securityInfo || !securityInfo.certificates || securityInfo.certificates.length === 0) {
     return;
   }
@@ -199,7 +198,7 @@ async function checkCert(requestId, tabId, hostname) {
   const browserCertHash = normalizeFingerprintHex(fingerprint);
 
   // Query API
-  const apiData = await queryApi(hostname);
+  const apiData = await queryApi(hostname, path);
 
   if (!apiData || apiData.error) {
     tabState[tabId] = { domain: hostname, browserCertHash: browserCertHash, status: 'error' };
@@ -330,22 +329,71 @@ browser.webRequest.onHeadersReceived.addListener(
   ['blocking']
 );
 
+// Reset per-tab state at the start of each top-level navigation, so the popup
+// never shows stale info from the previously visited page. .onion sites are
+// end-to-end encrypted by design, so mark them secure immediately.
+browser.webRequest.onBeforeRequest.addListener(
+  function(details) {
+    if (details.tabId < 0) return;
+    try {
+      const u = new URL(details.url);
+      const host = u.hostname;
+      if (host.endsWith('.onion')) {
+        const tabId = details.tabId;
+        tabState[tabId] = { domain: host, browserCertHash: null, status: 'onion_secure' };
+        updateIcon(tabId, 'onion_secure');
+        // Onion addresses are authenticated by their cryptographic name, so we
+        // don't verify a cert. We still query the marking database to surface
+        // the domaincert collection's description for this domain.
+        queryApi(host, u.pathname).then(function(apiData) {
+          if (apiData && tabState[tabId] && tabState[tabId].domain === host) {
+            tabState[tabId].apiData = apiData;
+          }
+        });
+      } else {
+        delete tabState[details.tabId];
+        updateIcon(details.tabId, 'not_marked'); // grey until the cert is checked
+      }
+    } catch (e) {}
+  },
+  { urls: ['<all_urls>'], types: ['main_frame'] }
+);
+
 // Listen for completed HTTPS main_frame requests
 browser.webRequest.onHeadersReceived.addListener(
   function(details) {
     if (details.tabId < 0) return;
     const url = new URL(details.url);
     if (url.protocol !== 'https:') return;
-    checkCert(details.requestId, details.tabId, url.hostname);
+    if (url.hostname.endsWith('.onion')) return; // handled as onion_secure
+    // Fetch the security info while the request is still suspended (so the
+    // certificate is reliably available — GeckoView releases it once the
+    // request resumes), then run the slower API lookup without blocking.
+    return browser.webRequest.getSecurityInfo(details.requestId, { certificateChain: true })
+      .then(function(securityInfo) {
+        checkCert(details.tabId, url.hostname, url.pathname, securityInfo);
+      })
+      .catch(function() {});
   },
   { urls: ['https://*/*'], types: ['main_frame'] },
   ['blocking']
 );
 
-// Re-apply icon when tab finishes loading (page action resets during navigation)
-browser.tabs.onUpdated.addListener(function(tabId, changeInfo) {
-  if (changeInfo.status === 'complete' && tabState[tabId]) {
-    updateIcon(tabId, tabState[tabId].status);
+// Re-apply icon when tab finishes loading (page action resets during navigation).
+// Also handle .onion addresses, which are cryptographically secure by design.
+browser.tabs.onUpdated.addListener(function(tabId, changeInfo, tab) {
+  if (changeInfo.status === 'complete') {
+    if (tabState[tabId]) {
+      updateIcon(tabId, tabState[tabId].status);
+    } else if (tab.url) {
+      try {
+        var url = new URL(tab.url);
+        if (url.hostname.endsWith('.onion')) {
+          tabState[tabId] = { domain: url.hostname, browserCertHash: null, status: 'onion_secure' };
+          updateIcon(tabId, 'onion_secure');
+        }
+      } catch (e) {}
+    }
   }
 });
 
