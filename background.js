@@ -1,5 +1,7 @@
 // Per-tab state: { domain, browserCertHash, apiResponse, matchIndex }
 const tabState = {};
+const topHost = {}; // tab -> navigated top-level host
+const topPath = {}; // tab -> navigated top-level path
 
 // API response cache: domain -> { data, timestamp }
 const apiCache = {};
@@ -7,6 +9,8 @@ const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
 const DEFAULT_API_URL = 'https://certimark.cc';
 const DEFAULT_API_PUBKEY_HASH = '512d578c6ea650c92361c8e20c8acaa1b3e9bf062a2aea839343d709b0ea3cf7';
+const DEFAULT_MARK_URL = 'https://xmark.cc';
+const DEFAULT_MARK_PUBKEY_HASH = 'a924a21bdecec29dff228fb13d36394f010c399d39bd9abd17a0ca7c349ce96d';
 
 async function getApiUrl() {
   try {
@@ -286,18 +290,29 @@ async function checkCert(tabId, hostname, path, securityInfo) {
   }
 }
 
-// Verify API server certificate against pinned pubkey hash
+// Verify the API server and marking server certificates against pinned hashes.
 let apiPinningFailed = false;
+
+function hostOf(url) {
+  try { return new URL(url).hostname; } catch (e) { return null; }
+}
 
 browser.webRequest.onHeadersReceived.addListener(
   async function(details) {
-    const apiUrl = await getApiUrl();
-    const apiHost = new URL(apiUrl).hostname;
     const reqHost = new URL(details.url).hostname;
-    if (reqHost !== apiHost) return;
 
-    const expectedHash = await getApiPubkeyHash();
-    if (!expectedHash) return; // pinning disabled if empty
+    // Pin both the API server (certimark.cc) and the marking server (xmark.cc)
+    // against their configured pubkey hashes.
+    const cfg = await browser.storage.local.get(['apiUrl', 'apiPubkeyHash', 'markUrl', 'markPubkeyHash']);
+    const pins = [
+      { host: hostOf(cfg.apiUrl || DEFAULT_API_URL), hash: cfg.apiPubkeyHash || DEFAULT_API_PUBKEY_HASH },
+      { host: hostOf(cfg.markUrl || DEFAULT_MARK_URL), hash: cfg.markPubkeyHash || DEFAULT_MARK_PUBKEY_HASH }
+    ];
+    let expectedHash = null;
+    for (let i = 0; i < pins.length; i++) {
+      if (pins[i].host === reqHost && pins[i].hash) { expectedHash = pins[i].hash; break; }
+    }
+    if (!expectedHash) return; // host not pinned (or pinning disabled with empty hash)
 
     let secInfo;
     try {
@@ -319,7 +334,7 @@ browser.webRequest.onHeadersReceived.addListener(
     }
 
     if (hex !== expectedHash.toLowerCase()) {
-      console.error('Certimark: API server pubkey hash mismatch! Expected: ' + expectedHash + ' Got: ' + hex);
+      console.error('Certimark: pubkey hash mismatch for ' + reqHost + '! Expected: ' + expectedHash + ' Got: ' + hex);
       apiPinningFailed = true;
       return { cancel: true };
     }
@@ -338,6 +353,8 @@ browser.webRequest.onBeforeRequest.addListener(
     try {
       const u = new URL(details.url);
       const host = u.hostname;
+      topHost[details.tabId] = host;
+      topPath[details.tabId] = u.pathname;
       if (host.endsWith('.onion')) {
         const tabId = details.tabId;
         tabState[tabId] = { domain: host, browserCertHash: null, status: 'onion_secure' };
@@ -359,23 +376,30 @@ browser.webRequest.onBeforeRequest.addListener(
   { urls: ['<all_urls>'], types: ['main_frame'] }
 );
 
-// Listen for completed HTTPS main_frame requests
+// Capture the page's TLS certificate from the first network response on the
+// top-level host. Using all request types (not just main_frame) covers
+// service-worker / cached main documents (e.g. x.com) whose main_frame request
+// produces no onHeadersReceived — we then read the cert from the first
+// same-host sub-request, which carries the same certificate.
 browser.webRequest.onHeadersReceived.addListener(
   function(details) {
     if (details.tabId < 0) return;
-    const url = new URL(details.url);
+    let url;
+    try { url = new URL(details.url); } catch (e) { return; }
     if (url.protocol !== 'https:') return;
     if (url.hostname.endsWith('.onion')) return; // handled as onion_secure
-    // Fetch the security info while the request is still suspended (so the
-    // certificate is reliably available — GeckoView releases it once the
-    // request resumes), then run the slower API lookup without blocking.
+    if (url.hostname !== topHost[details.tabId]) return; // only the page's own host
+    const st = tabState[details.tabId];
+    if (st && st.domain === url.hostname) return; // already resolved for this host
+    // Fetch the security info while the request is still suspended (GeckoView
+    // releases it once the request resumes); the slower API lookup runs after.
     return browser.webRequest.getSecurityInfo(details.requestId, { certificateChain: true })
       .then(function(securityInfo) {
-        checkCert(details.tabId, url.hostname, url.pathname, securityInfo);
+        checkCert(details.tabId, topHost[details.tabId], topPath[details.tabId], securityInfo);
       })
       .catch(function() {});
   },
-  { urls: ['https://*/*'], types: ['main_frame'] },
+  { urls: ['https://*/*'] },
   ['blocking']
 );
 
